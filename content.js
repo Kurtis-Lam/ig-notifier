@@ -2,18 +2,35 @@
   if (window.__igDmNotifierLoaded) return;
   window.__igDmNotifierLoaded = true;
 
-  let initialized = false;
-  let lastUnreadCount = 0;
-  let lastTitleCount = 0;
-  let seenThreadSnapshots = new Map();
-  let lastNotifyTime = 0;
-  const MIN_NOTIFY_COOLDOWN_MS = 1500;
+  const WARMUP_MS = 4500;
+  const ROUTE_WARMUP_MS = 3500;
+  const CONFIRM_DELAY_MS = 1200;
+  const MIN_NOTIFY_COOLDOWN_MS = 2500;
+  const DROP_SETTLE_MS = 12000;
 
+  let loadedAt = Date.now();
+  let lastPath = location.pathname;
+  let routeChangedAt = Date.now();
+  let inboxBaselined = location.pathname.startsWith("/direct/") ? false : false;
+  let inboxEnteredAt = location.pathname.startsWith("/direct/") ? Date.now() : 0;
+
+  let baselineBadgeCount = 0;
+  let baselineTitleCount = 0;
+  let pendingIncrease = null; // { count, since }
+  let dropCandidate = null; // { badge, title, since }
+  let seenUnreadKeys = new Set();
+  let lastNotifyTime = 0;
   let checkTimer = null;
 
-  function scheduleCheck(delay = 400) {
+  function scheduleCheck(delay = 500) {
     if (checkTimer) clearTimeout(checkTimer);
     checkTimer = setTimeout(runCheck, delay);
+  }
+
+  function inWarmup(now) {
+    if (now - loadedAt < WARMUP_MS) return true;
+    if (now - routeChangedAt < ROUTE_WARMUP_MS) return true;
+    return false;
   }
 
   function parseTitleCount() {
@@ -22,28 +39,29 @@
   }
 
   function parseDirectBadgeCount() {
-    const directLinks = document.querySelectorAll('a[href*="/direct/inbox"], a[href*="/direct/"]');
+    // Only trust explicit Direct messaging links / aria-labels (less flicker/false positives).
+    const directLinks = document.querySelectorAll('a[href^="/direct/inbox"], a[href="/direct/"]');
     let maxCount = 0;
 
     for (const link of directLinks) {
-      // Check aria-label like "Direct messaging - 2 new notifications link"
       const aria = link.getAttribute("aria-label") || "";
-      const ariaMatch = aria.match(/(\d+)\s+new/i);
+      const ariaMatch = aria.match(/(\d+)\s+(?:new|unread)/i);
       if (ariaMatch) {
         maxCount = Math.max(maxCount, parseInt(ariaMatch[1], 10));
+        continue;
       }
 
-      // Check numeric badge inside the link
-      const spans = link.querySelectorAll("span, div");
-      for (const el of spans) {
-        if (el.children.length === 0) {
-          const text = (el.textContent || "").trim();
-          if (/^\d{1,3}$/.test(text)) {
-            const val = parseInt(text, 10);
-            if (val > 0 && val < 999) {
-              maxCount = Math.max(maxCount, val);
-            }
-          }
+      // Check only small, standalone numeric badge leaves (typical Instagram red pill).
+      const leaves = link.querySelectorAll("span");
+      for (const el of leaves) {
+        if (el.children.length !== 0) continue;
+        const text = (el.textContent || "").trim();
+        if (!/^\d{1,2}$/.test(text)) continue;
+        const val = parseInt(text, 10);
+        if (val <= 0 || val > 99) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.width <= 36 && rect.height > 0 && rect.height <= 30) {
+          maxCount = Math.max(maxCount, val);
         }
       }
     }
@@ -57,37 +75,41 @@
       return results;
     }
 
-    // Instagram DM thread rows are buttons/links/listitems inside the inbox panel
-    const rows = document.querySelectorAll('[role="listitem"], [role="button"]');
-    for (const row of rows) {
-      // Heuristic: look for an unread dot indicator or bold text paired with a timestamp
-      const hasUnreadLabel = row.querySelector('[aria-label*="Unread"], [aria-label*="unread"]');
-      const fullText = (row.innerText || "").trim();
-      if (!fullText || fullText.length > 300) continue;
+    // Strict check: only real unread indicators inside direct thread rows/links.
+    const candidates = document.querySelectorAll(
+      '[role="listitem"], a[href^="/direct/t/"]'
+    );
 
-      const lines = fullText
+    for (const row of candidates) {
+      const hasUnreadIndicator = Boolean(
+        row.querySelector('[aria-label*="Unread" i]') ||
+          /unread/i.test(row.getAttribute("aria-label") || "")
+      );
+      if (!hasUnreadIndicator) continue;
+
+      const raw = (row.innerText || "").trim();
+      if (!raw || raw.length > 300) continue;
+
+      const lines = raw
         .split("\n")
         .map((l) => l.trim())
-        .filter(Boolean);
+        .filter((l) => l && !/^unread$/i.test(l));
 
       if (lines.length < 2) continue;
 
-      const sender = lines[0];
-      const preview = lines[1];
+      const sender = lines[0].slice(0, 80);
+      const preview = lines[1].slice(0, 140);
 
-      // Check if row has a bold unread style or explicit unread label
-      const hasBoldText = Array.from(row.querySelectorAll("span")).some((span) => {
-        const weight = window.getComputedStyle(span).fontWeight;
-        return parseInt(weight, 10) >= 600 && span.textContent?.trim() === preview;
-      });
-
-      if (hasUnreadLabel || hasBoldText) {
-        results.push({
-          key: `${sender}::${preview}`,
-          sender,
-          preview
-        });
+      // Skip UI chrome text or empty placeholders.
+      if (/^(requests|general|primary|messages|search|new message)$/i.test(sender)) {
+        continue;
       }
+
+      results.push({
+        key: `${sender}::${preview}`,
+        sender,
+        preview
+      });
     }
 
     return results;
@@ -100,20 +122,20 @@
       const ctx = new AudioCtx();
       const now = ctx.currentTime;
 
-      const osc1 = ctx.createOscillator();
-      const gain1 = ctx.createGain();
-      osc1.type = "sine";
-      osc1.frequency.setValueAtTime(587.33, now); // D5
-      osc1.frequency.setValueAtTime(880, now + 0.08); // A5
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(587.33, now);
+      osc.frequency.setValueAtTime(880, now + 0.08);
 
-      gain1.gain.setValueAtTime(0.0001, now);
-      gain1.gain.exponentialRampToValueAtTime(0.12, now + 0.02);
-      gain1.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
 
-      osc1.connect(gain1);
-      gain1.connect(ctx.destination);
-      osc1.start(now);
-      osc1.stop(now + 0.36);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.36);
     } catch {
       // Autoplay policies may block audio before user gesture.
     }
@@ -153,80 +175,131 @@
     }
   }
 
+  function handleRouteChange(now) {
+    if (location.pathname === lastPath) return;
+    lastPath = location.pathname;
+    routeChangedAt = now;
+    pendingIncrease = null;
+
+    if (location.pathname.startsWith("/direct/")) {
+      inboxEnteredAt = now;
+      inboxBaselined = false;
+    }
+  }
+
   function runCheck() {
+    const now = Date.now();
+    handleRouteChange(now);
+
     const badgeCount = parseDirectBadgeCount();
     const titleCount = parseTitleCount();
     const unreadCount = Math.max(badgeCount, titleCount);
     const unreadThreads = getUnreadThreads();
 
-    if (!initialized) {
-      lastUnreadCount = unreadCount;
-      lastTitleCount = titleCount;
-      seenThreadSnapshots = new Map(unreadThreads.map((t) => [t.key, true]));
-      initialized = true;
-      updateBadgeCount(unreadCount);
+    updateBadgeCount(unreadCount);
+
+    // 1. Warm-up / baseline phase: silently absorb existing unreads & never notify.
+    if (inWarmup(now)) {
+      baselineBadgeCount = Math.max(baselineBadgeCount, badgeCount);
+      baselineTitleCount = Math.max(baselineTitleCount, titleCount);
+      for (const t of unreadThreads) seenUnreadKeys.add(t.key);
+      if (location.pathname.startsWith("/direct/") && now - inboxEnteredAt >= ROUTE_WARMUP_MS) {
+        inboxBaselined = true;
+      }
+      pendingIncrease = null;
+      dropCandidate = null;
       return;
     }
 
-    if (unreadCount !== lastUnreadCount) {
-      updateBadgeCount(unreadCount);
+    // 2. First time landing in /direct/*: silently snapshot existing unread threads.
+    if (location.pathname.startsWith("/direct/") && !inboxBaselined) {
+      for (const t of unreadThreads) seenUnreadKeys.add(t.key);
+      if (inboxEnteredAt === 0) inboxEnteredAt = now;
+      if (now - inboxEnteredAt >= ROUTE_WARMUP_MS) {
+        inboxBaselined = true;
+      }
+      baselineBadgeCount = Math.max(baselineBadgeCount, badgeCount);
+      baselineTitleCount = Math.max(baselineTitleCount, titleCount);
+      pendingIncrease = null;
+      return;
     }
 
-    // 1. Check for newly unread threads with sender/preview when on /direct/*
-    let sentThreadNotif = false;
-    for (const thread of unreadThreads) {
-      if (!seenThreadSnapshots.has(thread.key)) {
-        seenThreadSnapshots.set(thread.key, true);
-        sendNotification({
-          sender: thread.sender,
-          text: thread.preview,
-          count: Math.max(unreadCount, unreadThreads.length)
-        });
-        sentThreadNotif = true;
-        break; // Avoid spamming multiple banners in a single tick
+    // 3. Lower baseline only after a sustained drop (prevents DOM unmount/remount flicker alerts).
+    const currentBaseline = Math.max(baselineBadgeCount, baselineTitleCount);
+    if (badgeCount < baselineBadgeCount || titleCount < baselineTitleCount) {
+      if (
+        !dropCandidate ||
+        dropCandidate.badge !== badgeCount ||
+        dropCandidate.title !== titleCount
+      ) {
+        dropCandidate = { badge: badgeCount, title: titleCount, since: now };
+      } else if (now - dropCandidate.since >= DROP_SETTLE_MS) {
+        baselineBadgeCount = badgeCount;
+        baselineTitleCount = titleCount;
+        dropCandidate = null;
+      }
+    } else {
+      dropCandidate = null;
+    }
+
+    // 4. Detect genuinely NEW unread thread rows (with explicit Unread indicator).
+    let notifiedFromThread = false;
+    if (location.pathname.startsWith("/direct/") && inboxBaselined) {
+      for (const t of unreadThreads) {
+        if (!seenUnreadKeys.has(t.key)) {
+          seenUnreadKeys.add(t.key);
+          // Only notify if the unread count did not stay strictly below baseline or it's a brand-new thread preview.
+          sendNotification({
+            sender: t.sender,
+            text: t.preview,
+            count: Math.max(unreadCount, 1)
+          });
+          baselineBadgeCount = Math.max(baselineBadgeCount, badgeCount);
+          baselineTitleCount = Math.max(baselineTitleCount, titleCount);
+          pendingIncrease = null;
+          notifiedFromThread = true;
+          break;
+        }
       }
     }
 
-    // Clean up read threads from snapshot map
-    const currentKeys = new Set(unreadThreads.map((t) => t.key));
-    for (const key of seenThreadSnapshots.keys()) {
-      if (!currentKeys.has(key)) {
-        seenThreadSnapshots.delete(key);
-      }
-    }
+    if (notifiedFromThread) return;
 
-    // 2. Fallback: unread badge or title count increased while not on thread detail
-    if (!sentThreadNotif) {
-      const badgeIncreased = badgeCount > lastUnreadCount;
-      const titleIncreased = titleCount > lastTitleCount;
-      if (badgeIncreased || titleIncreased) {
-        const diff = Math.max(badgeCount - lastUnreadCount, titleCount - lastTitleCount);
+    // 5. Fallback: confirm a real unread count increase that persists >= CONFIRM_DELAY_MS.
+    const increased = badgeCount > baselineBadgeCount || titleCount > baselineTitleCount;
+    if (increased && unreadCount > currentBaseline) {
+      if (!pendingIncrease || pendingIncrease.count !== unreadCount) {
+        pendingIncrease = { count: unreadCount, since: now };
+        scheduleCheck(CONFIRM_DELAY_MS + 100);
+        return;
+      }
+      if (now - pendingIncrease.since >= CONFIRM_DELAY_MS) {
+        const diff = unreadCount - currentBaseline;
+        baselineBadgeCount = Math.max(baselineBadgeCount, badgeCount);
+        baselineTitleCount = Math.max(baselineTitleCount, titleCount);
+        pendingIncrease = null;
+
         sendNotification({
           sender: "Instagram",
-          text:
-            diff > 1
-              ? `You have ${diff} new messages.`
-              : "You received a new message.",
+          text: diff > 1 ? `You have ${diff} new messages.` : "You received a new message.",
           count: unreadCount
         });
       }
+    } else {
+      pendingIncrease = null;
     }
-
-    lastUnreadCount = unreadCount;
-    lastTitleCount = titleCount;
   }
 
-  // Observe DOM mutations on body and title changes
-  const observer = new MutationObserver(() => scheduleCheck(350));
+  const observer = new MutationObserver(() => scheduleCheck(500));
   observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
     characterData: true
   });
 
-  // Periodic fallback check every 5 seconds
+  // Periodic fallback check
   setInterval(runCheck, 5000);
 
-  // Run initial baseline snapshot shortly after load
-  scheduleCheck(1200);
+  // Initial silent baseline
+  scheduleCheck(1000);
 })();
