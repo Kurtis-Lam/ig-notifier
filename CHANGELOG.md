@@ -1,3 +1,8 @@
+## 1.1.2
+- Fixes wrong sender/message being shown when a new DM arrives (removes the blind top-thread fallback that could pick an unrelated pinned or outgoing chat).
+- Uses inbox snapshot diffing to detect the exact thread whose preview changed, flipped to unread, or jumped to the top with a fresh timestamp.
+- Tightens outgoing self-message filtering (`You sent...`, `You replied...`, `You reacted...`, etc.) so your own sent messages are never reported as incoming DMs.
+
 ## 1.1.1
 - Replaces brittle role-based thread selectors with avatar-based row discovery so sender names, message previews, and profile pictures are reliably extracted even when Instagram omits `role="list"` / `role="listitem"`.
 - Converts sender profile pictures to local data URLs via CORS image reload (`crossOrigin="anonymous"`) so Chrome notifications on macOS display the avatar reliably.

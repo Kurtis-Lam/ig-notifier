@@ -5,7 +5,7 @@
   const INITIAL_WARMUP_MS = 4000;
   const BASELINE_SETTLE_MS = 1200;
   const ROUTE_WARMUP_MS = 1800;
-  const CONFIRM_DELAY_MS = 600;
+  const CONFIRM_DELAY_MS = 800;
   const DROP_SETTLE_MS = 1500;
   const MIN_NOTIFY_COOLDOWN_MS = 2000;
   const CHECK_THROTTLE_MS = 250;
@@ -25,10 +25,13 @@
 
   let inboxBaselined = false;
   let inboxEnteredAt = location.pathname.startsWith("/direct/") ? Date.now() : 0;
+  let hasSeenInboxRows = false;
 
   let pendingIncrease = null; // { count, since }
   let dropCandidate = null; // { count, since }
   let seenUnreadKeys = loadSeenKeys();
+  // senderLower -> { previewLower, isUnread, ageMinutes }
+  const knownThreadSnapshots = new Map();
   let lastNotifyTime = 0;
 
   let throttleTimer = null;
@@ -211,6 +214,12 @@
     return { clean: trimmed, ageMinutes: null };
   }
 
+  function isOutgoingPreview(preview) {
+    return /^(?:you:|you\s+(?:sent|replied|reacted|shared|liked|unsent|removed|called|missed|named|added|created|started)\b|seen\b)/i.test(
+      preview.trim()
+    );
+  }
+
   function hasBlueUnreadDot(root) {
     const candidates = root.querySelectorAll("span, div, svg");
     for (const el of candidates) {
@@ -283,7 +292,6 @@
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
 
-      // Center-crop square cover draw so avatars never stretch.
       const sw = img.naturalWidth;
       const sh = img.naturalHeight;
       const side = Math.min(sw, sh);
@@ -328,9 +336,6 @@
     const wideLayout = window.innerWidth > 900;
     const rowMap = new Map();
 
-    // Walk upward from every profile-picture-sized <img> in the inbox pane.
-    // Works regardless of whether Instagram uses role="listitem", role="button",
-    // a[href^="/direct/t/"], or plain <div> wrappers.
     const imgs = document.querySelectorAll("img[src]");
     for (const img of imgs) {
       if (img.closest("header, nav")) continue;
@@ -352,7 +357,6 @@
         if (cur.tagName === "HEADER" || cur.tagName === "NAV") break;
         const rect = cur.getBoundingClientRect();
         if (rect.height > 140) break;
-        // Skip horizontal scrollable carousels (e.g. Notes tray).
         if (cur.scrollWidth > cur.clientWidth + 24) break;
 
         if (rect.width >= 150 && rect.height >= 44 && rect.height <= 135) {
@@ -450,19 +454,20 @@
         preview = extractEmojiFallback(row) || "Sent a message";
       }
 
-      // Ignore outgoing messages sent by the user themselves.
-      if (/^(?:you:|you sent\b|you reacted\b|you replied\b|seen\b)/i.test(preview)) {
-        continue;
-      }
-
+      const outgoing = isOutgoingPreview(preview);
       const isUnread = rowHasUnreadIndicator(row);
       const avatarUrl = avatarImg?.currentSrc || avatarImg?.src || "";
-      const normalizedKey = `${sender.toLowerCase()}::${preview.toLowerCase()}`;
+      const senderLower = sender.toLowerCase();
+      const previewLower = preview.toLowerCase();
+      const normalizedKey = `${senderLower}::${previewLower}`;
 
       results.push({
         key: normalizedKey,
         sender,
+        senderLower,
         preview,
+        previewLower,
+        outgoing,
         avatarImg,
         avatarUrl,
         ageMinutes,
@@ -472,6 +477,68 @@
     }
 
     return results;
+  }
+
+  function snapshotThreads(threads) {
+    for (const t of threads) {
+      knownThreadSnapshots.set(t.senderLower, {
+        previewLower: t.previewLower,
+        isUnread: t.isUnread,
+        ageMinutes: t.ageMinutes
+      });
+      if (t.isUnread) {
+        addSeenKey(t.key);
+      }
+    }
+  }
+
+  function findNewlyChangedIncomingThreads(threads) {
+    const changed = [];
+
+    for (const t of threads) {
+      const prev = knownThreadSnapshots.get(t.senderLower);
+
+      // Always update the snapshot with the latest observed state.
+      knownThreadSnapshots.set(t.senderLower, {
+        previewLower: t.previewLower,
+        isUnread: t.isUnread,
+        ageMinutes: t.ageMinutes
+      });
+
+      // Never notify for outgoing messages sent by the user themselves.
+      if (t.outgoing) continue;
+
+      // Never notify for old threads or threads far down the list (revealed by scrolling).
+      const isOldByTime = t.ageMinutes !== null && t.ageMinutes > MAX_FRESH_AGE_MINUTES;
+      const isTooFarDown = t.rowIndex >= MAX_TOP_ROWS_FOR_NOTIFY;
+      if (isOldByTime || isTooFarDown) {
+        if (t.isUnread) addSeenKey(t.key);
+        continue;
+      }
+
+      if (!prev) {
+        // Brand-new thread appearing near the top of the inbox (e.g. an older chat just got a new DM).
+        // Require a fresh timestamp (now / 1m) or explicit unread indicator not previously seen.
+        const isVeryFresh = t.ageMinutes !== null && t.ageMinutes <= 1;
+        if (isVeryFresh || (t.isUnread && !seenUnreadKeys.has(t.key))) {
+          changed.push(t);
+        }
+        continue;
+      }
+
+      const previewChanged = prev.previewLower !== t.previewLower;
+      const becameUnread = !prev.isUnread && t.isUnread;
+      const timestampReset =
+        prev.ageMinutes !== null &&
+        t.ageMinutes !== null &&
+        t.ageMinutes < prev.ageMinutes;
+
+      if (previewChanged || becameUnread || timestampReset) {
+        changed.push(t);
+      }
+    }
+
+    return changed;
   }
 
   function playChime() {
@@ -557,6 +624,8 @@
       if (isDirect) {
         inboxEnteredAt = now;
         inboxBaselined = false;
+        hasSeenInboxRows = false;
+        knownThreadSnapshots.clear();
       }
     }
   }
@@ -570,7 +639,6 @@
     const badgeState = parseDirectBadgeState();
     const titleCount = parseTitleCount();
     const inboxThreads = getInboxThreads();
-    const unreadThreads = inboxThreads.filter((t) => t.isUnread);
 
     const effectiveCount = badgeState.found
       ? badgeState.count
@@ -599,9 +667,12 @@
       }
       if (isDirectPage) {
         baselineTitleCount = Math.max(baselineTitleCount, titleCount);
-        for (const t of unreadThreads) addSeenKey(t.key);
+        if (inboxThreads.length > 0) {
+          hasSeenInboxRows = true;
+          snapshotThreads(inboxThreads);
+        }
         if (inboxEnteredAt === 0) inboxEnteredAt = now;
-        if (now - inboxEnteredAt >= ROUTE_WARMUP_MS) {
+        if (now - inboxEnteredAt >= ROUTE_WARMUP_MS && hasSeenInboxRows) {
           inboxBaselined = true;
         }
       }
@@ -617,20 +688,25 @@
       }
       if (isDirectPage) {
         baselineTitleCount = Math.max(baselineTitleCount, titleCount);
-        for (const t of unreadThreads) addSeenKey(t.key);
+        if (inboxThreads.length > 0) {
+          hasSeenInboxRows = true;
+          snapshotThreads(inboxThreads);
+        }
       }
     }
 
-    // 2. First time landing in /direct/*: silently snapshot existing unread threads.
-    if (isDirectPage && !inboxBaselined) {
-      for (const t of unreadThreads) addSeenKey(t.key);
-      if (inboxEnteredAt === 0) inboxEnteredAt = now;
-      if (now - inboxEnteredAt >= ROUTE_WARMUP_MS) {
-        inboxBaselined = true;
-      } else {
-        pendingIncrease = null;
-        return;
+    // 2. First time inbox rows appear on /direct/*: silently snapshot them before diffing.
+    if (isDirectPage && (!inboxBaselined || !hasSeenInboxRows)) {
+      if (inboxThreads.length > 0) {
+        hasSeenInboxRows = true;
+        snapshotThreads(inboxThreads);
       }
+      if (inboxEnteredAt === 0) inboxEnteredAt = now;
+      if (hasSeenInboxRows && now - inboxEnteredAt >= ROUTE_WARMUP_MS) {
+        inboxBaselined = true;
+      }
+      pendingIncrease = null;
+      return;
     }
 
     // 3. Lower baseline quickly (1.5s) ONLY when the Direct badge is actually mounted.
@@ -654,35 +730,23 @@
       dropCandidate = null;
     }
 
-    // 4. Detect genuinely NEW unread thread rows on /direct/* (fresh & near top of inbox).
-    let notifiedFromThread = false;
-    if (isDirectPage && inboxBaselined) {
-      for (const t of unreadThreads) {
-        if (seenUnreadKeys.has(t.key)) continue;
-
-        addSeenKey(t.key);
-
-        const isOldByTime = t.ageMinutes !== null && t.ageMinutes > MAX_FRESH_AGE_MINUTES;
-        const isTooFarDown = t.rowIndex >= MAX_TOP_ROWS_FOR_NOTIFY;
-        if (isOldByTime || isTooFarDown) {
-          continue;
+    // 4. Diff inbox threads against known snapshots to find genuinely new incoming messages.
+    if (isDirectPage && inboxBaselined && inboxThreads.length > 0) {
+      const changedIncoming = findNewlyChangedIncomingThreads(inboxThreads);
+      if (changedIncoming.length > 0) {
+        const newest = changedIncoming[0];
+        addSeenKey(newest.key);
+        void notifyForThread(newest);
+        if (badgeState.found) {
+          baselineBadgeCount = Math.max(baselineBadgeCount, badgeState.count);
         }
-
-        if (!notifiedFromThread) {
-          void notifyForThread(t);
-          if (badgeState.found) {
-            baselineBadgeCount = Math.max(baselineBadgeCount, badgeState.count);
-          }
-          baselineTitleCount = Math.max(baselineTitleCount, titleCount);
-          pendingIncrease = null;
-          notifiedFromThread = true;
-        }
+        baselineTitleCount = Math.max(baselineTitleCount, titleCount);
+        pendingIncrease = null;
+        return;
       }
     }
 
-    if (notifiedFromThread) return;
-
-    // 5. Count-based detection: confirm a real DM unread increase that persists >= CONFIRM_DELAY_MS.
+    // 5. Fallback count-based detection (primarily for non-/direct/ pages where no inbox DOM exists).
     const currentBaseline = badgeState.found ? baselineBadgeCount : baselineTitleCount;
     if (effectiveCount !== null && effectiveCount > currentBaseline) {
       if (!pendingIncrease || pendingIncrease.count !== effectiveCount) {
@@ -698,25 +762,22 @@
         }
         pendingIncrease = null;
 
-        // Grab sender, preview, and avatar from the top inbox thread.
-        const freshThread = isDirectPage
-          ? unreadThreads.find(
+        // Only attach a thread if it is genuinely unread and not previously seen — NEVER blindly
+        // grab inboxThreads[0] (which could be an unrelated pinned or outgoing thread).
+        const unseenUnread = isDirectPage
+          ? inboxThreads.find(
               (t) =>
+                !t.outgoing &&
+                t.isUnread &&
+                !seenUnreadKeys.has(t.key) &&
                 t.rowIndex < MAX_TOP_ROWS_FOR_NOTIFY &&
                 (t.ageMinutes === null || t.ageMinutes <= MAX_FRESH_AGE_MINUTES)
-            ) ||
-            inboxThreads.find(
-              (t) =>
-                t.rowIndex < 3 &&
-                (t.ageMinutes === null || t.ageMinutes <= 5)
-            ) ||
-            inboxThreads[0] ||
-            null
+            )
           : null;
 
-        if (freshThread) {
-          addSeenKey(freshThread.key);
-          void notifyForThread(freshThread);
+        if (unseenUnread) {
+          addSeenKey(unseenUnread.key);
+          void notifyForThread(unseenUnread);
         } else {
           sendNotification({
             sender: "Instagram",
