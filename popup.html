@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Instagram DM Notifier</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="logo-wrap">
+        <img src="icons/icon48.png" alt="Logo" class="logo" />
+        <div>
+          <h1>IG DM Notifier</h1>
+          <p id="statusText" class="status">Checking Instagram tab…</p>
+        </div>
+      </div>
+    </header>
+
+    <main class="controls">
+      <label class="toggle-row">
+        <div>
+          <span class="label-title">Enable notifications</span>
+          <span class="label-sub">Show desktop banner for new DMs</span>
+        </div>
+        <input type="checkbox" id="enabled" />
+        <span class="switch"></span>
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <span class="label-title">Message preview</span>
+          <span class="label-sub">Show sender & snippet when available</span>
+        </div>
+        <input type="checkbox" id="showPreview" />
+        <span class="switch"></span>
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <span class="label-title">Notification sound</span>
+          <span class="label-sub">Play a gentle chime on new message</span>
+        </div>
+        <input type="checkbox" id="sound" />
+        <span class="switch"></span>
+      </label>
+
+      <label class="toggle-row">
+        <div>
+          <span class="label-title">Notify when focused</span>
+          <span class="label-sub">Alert even while viewing Instagram</span>
+        </div>
+        <input type="checkbox" id="notifyWhenFocused" />
+        <span class="switch"></span>
+      </label>
+    </main>
+
+    <div class="actions">
+      <button id="testBtn" class="btn primary">Send test notification</button>
+      <button id="openBtn" class="btn secondary">Open Instagram DMs</button>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
