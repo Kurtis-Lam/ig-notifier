@@ -1,3 +1,9 @@
+## 1.0.2
+- Fixes missed notifications when receiving a new DM from another account (including right after reading a message, when a thread already had unread messages, or when non-DM notifications are in the page title).
+- Fixes old unread messages popping up when scrolling the inbox, when relative timestamps tick over (e.g. `5m` → `6m`, `1h` → `2h`), when Instagram loads slowly, or after closing fullscreen Stories/modals.
+- Improves unread thread detection across Instagram Web layouts (supports blue unread dot indicators, virtualized thread lists, and `div`/`span` badges).
+- Adds per-tab unread badge tracking and short cross-tab notification deduplication when multiple Instagram tabs are open.
+
 ## 1.0.1
 - Fixes glitchy notifications popping up for old or existing unread messages on page load and tab switches.
 - Adds a silent warm-up baseline when opening Instagram or navigating to `/direct/inbox/` so existing unreads are ignored.

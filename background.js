@@ -6,6 +6,9 @@ const DEFAULT_SETTINGS = {
 };
 
 const notificationTabMap = new Map();
+const tabUnreadCounts = new Map();
+let lastNotifDedup = { key: "", time: 0 };
+const CROSS_TAB_DEDUP_MS = 3000;
 
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
@@ -34,8 +37,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handleMessage(message, sender) {
   switch (message.type) {
     case "UNREAD_COUNT": {
-      const count = Number(message.count) || 0;
-      await updateBadge(count);
+      const count = Math.max(0, Number(message.count) || 0);
+      if (sender.tab?.id !== undefined) {
+        tabUnreadCounts.set(sender.tab.id, count);
+      }
+      const maxCount = Math.max(0, ...tabUnreadCounts.values());
+      await updateBadge(maxCount);
       return { ok: true };
     }
 
@@ -65,6 +72,14 @@ async function handleMessage(message, sender) {
         : message.count > 1
           ? `You have ${message.count} unread messages.`
           : "You received a new message.";
+
+      // Deduplicate identical notifications fired simultaneously by multiple open Instagram tabs.
+      const dedupKey = `${senderName.toLowerCase()}::${preview.toLowerCase()}`;
+      const now = Date.now();
+      if (lastNotifDedup.key === dedupKey && now - lastNotifDedup.time < CROSS_TAB_DEDUP_MS) {
+        return { ok: true, skipped: "duplicate" };
+      }
+      lastNotifDedup = { key: dedupKey, time: now };
 
       const notifId = `ig-dm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       if (tabId !== undefined) {
@@ -209,6 +224,13 @@ chrome.notifications.onClicked.addListener(async (notifId) => {
 
 chrome.notifications.onClosed.addListener((notifId) => {
   notificationTabMap.delete(notifId);
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  if (tabUnreadCounts.delete(tabId)) {
+    const maxCount = Math.max(0, ...tabUnreadCounts.values());
+    await updateBadge(maxCount);
+  }
 });
 
 async function focusOrOpenInstagram() {
