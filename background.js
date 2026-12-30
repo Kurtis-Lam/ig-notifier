@@ -1,0 +1,226 @@
+const DEFAULT_SETTINGS = {
+  enabled: true,
+  sound: true,
+  notifyWhenFocused: false,
+  showPreview: true
+};
+
+const notificationTabMap = new Map();
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const existing = await chrome.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
+  const toSet = {};
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    if (existing[key] === undefined) {
+      toSet[key] = value;
+    }
+  }
+  if (Object.keys(toSet).length > 0) {
+    await chrome.storage.sync.set(toSet);
+  }
+  updateBadge(0);
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handleMessage(message, sender)
+    .then((result) => sendResponse(result))
+    .catch((err) => {
+      console.error("[IG DM Notifier]", err);
+      sendResponse({ ok: false, error: String(err) });
+    });
+  return true;
+});
+
+async function handleMessage(message, sender) {
+  switch (message.type) {
+    case "UNREAD_COUNT": {
+      const count = Number(message.count) || 0;
+      await updateBadge(count);
+      return { ok: true };
+    }
+
+    case "NEW_DM": {
+      const settings = await getSettings();
+      if (!settings.enabled) {
+        return { ok: true, skipped: "disabled" };
+      }
+
+      const tabId = sender.tab?.id;
+      const windowId = sender.tab?.windowId;
+
+      if (!settings.notifyWhenFocused && sender.tab?.active && windowId !== undefined) {
+        try {
+          const win = await chrome.windows.get(windowId);
+          if (win.focused && message.isVisible) {
+            return { ok: true, skipped: "focused" };
+          }
+        } catch {
+          // Window lookup failed; continue and show notification.
+        }
+      }
+
+      const senderName = (message.sender || "Instagram").trim();
+      const preview = settings.showPreview && message.text
+        ? message.text.trim()
+        : message.count > 1
+          ? `You have ${message.count} unread messages.`
+          : "You received a new message.";
+
+      const notifId = `ig-dm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      if (tabId !== undefined) {
+        notificationTabMap.set(notifId, { tabId, windowId });
+      }
+
+      await createNotification(notifId, senderName, preview, message.count);
+      await chrome.storage.local.set({
+        lastNotification: {
+          sender: senderName,
+          preview,
+          time: Date.now()
+        }
+      });
+
+      return { ok: true, playSound: settings.sound };
+    }
+
+    case "TEST_NOTIFICATION": {
+      const level = await getPermissionLevel();
+      if (level === "denied") {
+        return {
+          ok: false,
+          permissionLevel: level,
+          error: "Notifications are blocked in Chrome/macOS settings."
+        };
+      }
+      const notifId = `ig-dm-test-${Date.now()}`;
+      await createNotification(
+        notifId,
+        "Instagram DM Notifier",
+        "Notifications are working! You'll see alerts like this when new messages arrive.",
+        1
+      );
+      return { ok: true, permissionLevel: level, notifId };
+    }
+
+    case "GET_STATUS": {
+      const [tabs, permissionLevel] = await Promise.all([
+        chrome.tabs.query({ url: "https://www.instagram.com/*" }),
+        getPermissionLevel()
+      ]);
+      return {
+        ok: true,
+        open: tabs.length > 0,
+        count: tabs.length,
+        permissionLevel
+      };
+    }
+
+    case "CHECK_IG_TAB": {
+      const tabs = await chrome.tabs.query({ url: "https://www.instagram.com/*" });
+      return {
+        ok: true,
+        open: tabs.length > 0,
+        count: tabs.length
+      };
+    }
+
+    case "OPEN_INSTAGRAM": {
+      await focusOrOpenInstagram();
+      return { ok: true };
+    }
+
+    default:
+      return { ok: false, error: "Unknown message type" };
+  }
+}
+
+async function getSettings() {
+  const stored = await chrome.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
+  return { ...DEFAULT_SETTINGS, ...stored };
+}
+
+function getPermissionLevel() {
+  return new Promise((resolve) => {
+    if (!chrome.notifications?.getPermissionLevel) {
+      resolve("unknown");
+      return;
+    }
+    chrome.notifications.getPermissionLevel((level) => {
+      resolve(level || "unknown");
+    });
+  });
+}
+
+async function updateBadge(count) {
+  if (count > 0) {
+    const text = count > 99 ? "99+" : String(count);
+    await chrome.action.setBadgeText({ text });
+    await chrome.action.setBadgeBackgroundColor({ color: "#E1306C" });
+    if (chrome.action.setBadgeTextColor) {
+      await chrome.action.setBadgeTextColor({ color: "#FFFFFF" });
+    }
+  } else {
+    await chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+function createNotification(notifId, title, message, count) {
+  return new Promise((resolve, reject) => {
+    const options = {
+      type: "basic",
+      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+      title,
+      message,
+      priority: 2,
+      requireInteraction: false
+    };
+
+    if (count > 1) {
+      options.contextMessage = `${count} unread`;
+    }
+
+    chrome.notifications.create(notifId, options, (id) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve(id);
+      }
+    });
+  });
+}
+
+chrome.notifications.onClicked.addListener(async (notifId) => {
+  chrome.notifications.clear(notifId);
+  const target = notificationTabMap.get(notifId);
+  notificationTabMap.delete(notifId);
+
+  if (target) {
+    try {
+      await chrome.windows.update(target.windowId, { focused: true });
+      await chrome.tabs.update(target.tabId, { active: true });
+      return;
+    } catch {
+      // Tab/window was closed; fall through to open a fresh one.
+    }
+  }
+
+  await focusOrOpenInstagram();
+});
+
+chrome.notifications.onClosed.addListener((notifId) => {
+  notificationTabMap.delete(notifId);
+});
+
+async function focusOrOpenInstagram() {
+  const tabs = await chrome.tabs.query({ url: "https://www.instagram.com/*" });
+  if (tabs.length > 0) {
+    const tab = tabs[0];
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await chrome.tabs.update(tab.id, { active: true });
+    if (!tab.url?.includes("/direct/")) {
+      await chrome.tabs.update(tab.id, { url: "https://www.instagram.com/direct/inbox/" });
+    }
+  } else {
+    await chrome.tabs.create({ url: "https://www.instagram.com/direct/inbox/" });
+  }
+}
