@@ -1,3 +1,6 @@
+## 1.2.2
+- Formats notification banners as `Instagram` (title), sender/group chat name (subtitle), and message text (body), with the sender's profile picture on the right.
+
 ## 1.2.1
 - Fixes non-stop repeated notification spam by deduplicating inbox rows per sender, enforcing a 60-second per-message cooldown, ignoring transient status text (`Typing...`, `Sending...`), and adding a burst rate-limit safety fuse.
 - Reverts the experimental PWA Web Notification path back to standard Chrome notifications (macOS Chrome still displays the Chrome icon on the left even for PWA web notifications).

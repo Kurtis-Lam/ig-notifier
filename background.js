@@ -94,9 +94,14 @@ async function handleMessage(message, sender) {
         notificationTabMap.set(notifId, { tabId, windowId });
       }
 
+      const hasSender = senderName && senderName.toLowerCase() !== "instagram";
+      const notifTitle = "Instagram";
+      const notifSubtitle = hasSender ? senderName : "";
+
       await createNotificationWithFallback(
         notifId,
-        senderName,
+        notifTitle,
+        notifSubtitle,
         preview,
         message.avatarDataUrl || null,
         message.avatarUrl || null
@@ -124,6 +129,7 @@ async function handleMessage(message, sender) {
       const notifId = `ig-dm-test-${Date.now()}`;
       await createNotification(
         notifId,
+        "Instagram",
         "Instagram DM Notifier",
         "Notifications are working! You'll see alerts like this when new messages arrive.",
         chrome.runtime.getURL("icons/icon128.png")
@@ -193,7 +199,7 @@ async function updateBadge(count) {
   }
 }
 
-async function createNotificationWithFallback(notifId, title, message, avatarDataUrl, avatarUrl) {
+async function createNotificationWithFallback(notifId, title, subtitle, message, avatarDataUrl, avatarUrl) {
   const defaultIcon = chrome.runtime.getURL("icons/icon128.png");
   const candidates = [];
   if (avatarDataUrl) candidates.push(avatarDataUrl);
@@ -203,7 +209,7 @@ async function createNotificationWithFallback(notifId, title, message, avatarDat
   let lastErr = null;
   for (const iconUrl of candidates) {
     try {
-      return await createNotification(notifId, title, message, iconUrl);
+      return await createNotification(notifId, title, subtitle, message, iconUrl);
     } catch (err) {
       lastErr = err;
     }
@@ -211,7 +217,7 @@ async function createNotificationWithFallback(notifId, title, message, avatarDat
   throw lastErr || new Error("Failed to create notification");
 }
 
-function createNotification(notifId, title, message, iconUrl) {
+function createNotification(notifId, title, subtitle, message, iconUrl) {
   return new Promise((resolve, reject) => {
     const options = {
       type: "basic",
@@ -221,6 +227,10 @@ function createNotification(notifId, title, message, iconUrl) {
       priority: 2,
       requireInteraction: false
     };
+
+    if (subtitle) {
+      options.contextMessage = subtitle;
+    }
 
     chrome.notifications.create(notifId, options, (id) => {
       if (chrome.runtime.lastError) {

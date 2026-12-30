@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Instagram DM Notifier",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "WhatsApp-style desktop notifications, unread badge, and sound alerts for Instagram direct messages in Chrome and the Instagram Chrome app.",
   "permissions": [
     "notifications",
