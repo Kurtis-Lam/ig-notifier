@@ -1,3 +1,8 @@
+## 1.1.1
+- Replaces brittle role-based thread selectors with avatar-based row discovery so sender names, message previews, and profile pictures are reliably extracted even when Instagram omits `role="list"` / `role="listitem"`.
+- Converts sender profile pictures to local data URLs via CORS image reload (`crossOrigin="anonymous"`) so Chrome notifications on macOS display the avatar reliably.
+- Prefers rich notifications from `/direct/*` tabs over generic fallback alerts from non-inbox tabs when multiple Instagram tabs are open.
+
 ## 1.1.0
 - Displays the sender's profile picture in notifications when available (falls back to the Instagram logo).
 - Removes the total unread count subtitle (e.g. `6 unread`) from notification banners.

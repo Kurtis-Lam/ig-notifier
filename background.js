@@ -55,6 +55,16 @@ async function handleMessage(message, sender) {
       const tabId = sender.tab?.id;
       const windowId = sender.tab?.windowId;
 
+      // If this is a generic fallback alert from a non-/direct/ tab (e.g. Home feed),
+      // skip it when another open Instagram tab is already on /direct/ so the rich
+      // notification (sender + message + profile picture) wins.
+      if (message.isGeneric) {
+        const igTabs = await chrome.tabs.query({ url: "https://www.instagram.com/direct/*" });
+        if (igTabs.some((t) => t.id !== tabId)) {
+          return { ok: true, skipped: "prefer-direct-tab" };
+        }
+      }
+
       if (!settings.notifyWhenFocused && sender.tab?.active && windowId !== undefined) {
         try {
           const win = await chrome.windows.get(windowId);

@@ -135,7 +135,6 @@
       if (!isVisible) continue;
       foundVisibleLink = true;
 
-      // Check aria-label on the link itself and its labeled descendants.
       const ariaNodes = [link, ...link.querySelectorAll("[aria-label]")];
       let matchedAria = false;
       for (const node of ariaNodes) {
@@ -150,7 +149,6 @@
       }
       if (matchedAria) continue;
 
-      // Check small standalone numeric badge leaves (Instagram red pill).
       const leaves = link.querySelectorAll("span, div");
       for (const el of leaves) {
         if (el.children.length !== 0) continue;
@@ -213,8 +211,8 @@
     return { clean: trimmed, ageMinutes: null };
   }
 
-  function hasBlueUnreadDot(row) {
-    const candidates = row.querySelectorAll("span, div, svg");
+  function hasBlueUnreadDot(root) {
+    const candidates = root.querySelectorAll("span, div, svg");
     for (const el of candidates) {
       const isSvg = el.tagName.toLowerCase() === "svg";
       if (!isSvg && (el.children.length !== 0 || (el.textContent || "").trim() !== "")) {
@@ -235,7 +233,6 @@
       const r = parseInt(rgb[1], 10);
       const g = parseInt(rgb[2], 10);
       const b = parseInt(rgb[3], 10);
-      // Instagram unread dot is bright blue/indigo (e.g. rgb(0, 149, 246), rgb(74, 93, 249)).
       if (b >= 190 && b - r >= 70 && g <= 185) {
         if (isSvg) return true;
         const radius = parseFloat(style.borderRadius) || 0;
@@ -248,38 +245,32 @@
   }
 
   function rowHasUnreadIndicator(row) {
-    if (
-      row.querySelector('[aria-label*="Unread" i]') ||
-      /unread/i.test(row.getAttribute("aria-label") || "")
-    ) {
-      return true;
+    const roots = [row];
+    if (row.parentElement?.getAttribute("role") === "listitem") {
+      roots.push(row.parentElement);
     }
 
-    const leaves = row.querySelectorAll("span, div");
-    for (const el of leaves) {
-      if (el.children.length === 0 && /^unread$/i.test((el.textContent || "").trim())) {
+    for (const root of roots) {
+      if (
+        root.querySelector('[aria-label*="Unread" i]') ||
+        /unread/i.test(root.getAttribute("aria-label") || "")
+      ) {
+        return true;
+      }
+
+      const leaves = root.querySelectorAll("span, div");
+      for (const el of leaves) {
+        if (el.children.length === 0 && /^unread$/i.test((el.textContent || "").trim())) {
+          return true;
+        }
+      }
+
+      if (hasBlueUnreadDot(root)) {
         return true;
       }
     }
 
-    return hasBlueUnreadDot(row);
-  }
-
-  function findRowAvatarImg(row) {
-    const imgs = row.querySelectorAll("img[src]");
-    for (const img of imgs) {
-      const rect = img.getBoundingClientRect();
-      if (
-        rect.width >= 32 &&
-        rect.width <= 76 &&
-        rect.height >= 32 &&
-        rect.height <= 76 &&
-        Math.abs(rect.width - rect.height) <= 6
-      ) {
-        return img;
-      }
-    }
-    return null;
+    return false;
   }
 
   function extractAvatarDataUrl(img) {
@@ -291,44 +282,120 @@
       canvas.height = size;
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
-      ctx.drawImage(img, 0, 0, size, size);
+
+      // Center-crop square cover draw so avatars never stretch.
+      const sw = img.naturalWidth;
+      const sh = img.naturalHeight;
+      const side = Math.min(sw, sh);
+      const sx = (sw - side) / 2;
+      const sy = (sh - side) / 2;
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
       return canvas.toDataURL("image/png");
     } catch {
-      // Canvas may be tainted if CDN image lacks CORS headers; background.js will use avatarUrl.
       return null;
     }
   }
 
+  function loadAvatarDataUrl(img, avatarUrl) {
+    const immediate = extractAvatarDataUrl(img);
+    if (immediate) return Promise.resolve(immediate);
+    if (!avatarUrl) return Promise.resolve(null);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), 900);
+
+      const probe = new Image();
+      probe.crossOrigin = "anonymous";
+      probe.onload = () => {
+        clearTimeout(timer);
+        done(extractAvatarDataUrl(probe));
+      };
+      probe.onerror = () => {
+        clearTimeout(timer);
+        done(null);
+      };
+      probe.src = avatarUrl;
+    });
+  }
+
   function collectThreadRows() {
-    const rawCandidates = Array.from(
-      document.querySelectorAll(
-        '[role="listitem"], [role="row"], [role="button"], a[href^="/direct/t/"]'
-      )
-    );
-
     const wideLayout = window.innerWidth > 900;
-    const valid = [];
+    const rowMap = new Map();
 
-    for (const el of rawCandidates) {
-      if (el.closest("header, nav")) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 140 || rect.height < 44 || rect.height > 130) continue;
-      // On desktop split view, thread list is in the left inbox pane (not the right chat pane).
-      if (wideLayout && rect.left > 480) continue;
+    // Walk upward from every profile-picture-sized <img> in the inbox pane.
+    // Works regardless of whether Instagram uses role="listitem", role="button",
+    // a[href^="/direct/t/"], or plain <div> wrappers.
+    const imgs = document.querySelectorAll("img[src]");
+    for (const img of imgs) {
+      if (img.closest("header, nav")) continue;
+      const imgRect = img.getBoundingClientRect();
+      if (
+        imgRect.width < 32 ||
+        imgRect.width > 76 ||
+        imgRect.height < 32 ||
+        imgRect.height > 76 ||
+        Math.abs(imgRect.width - imgRect.height) > 8
+      ) {
+        continue;
+      }
+      if (wideLayout && imgRect.left > 480) continue;
 
-      const avatarImg = findRowAvatarImg(el);
-      if (!avatarImg) continue;
+      let cur = img.parentElement;
+      let bestRow = null;
+      for (let depth = 0; depth < 10 && cur && cur !== document.body; depth++) {
+        if (cur.tagName === "HEADER" || cur.tagName === "NAV") break;
+        const rect = cur.getBoundingClientRect();
+        if (rect.height > 140) break;
+        // Skip horizontal scrollable carousels (e.g. Notes tray).
+        if (cur.scrollWidth > cur.clientWidth + 24) break;
 
-      valid.push({ el, rect, avatarImg });
+        if (rect.width >= 150 && rect.height >= 44 && rect.height <= 135) {
+          const text = (cur.innerText || "").trim();
+          if (text.includes("\n") && text.length <= 350) {
+            bestRow = { el: cur, rect, avatarImg: img };
+            const role = cur.getAttribute("role");
+            if (
+              cur.tagName === "A" ||
+              role === "listitem" ||
+              role === "button" ||
+              role === "row"
+            ) {
+              break;
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+
+      if (bestRow && !rowMap.has(bestRow.el)) {
+        rowMap.set(bestRow.el, bestRow);
+      }
     }
 
-    // Deduplicate nested candidates: keep the innermost row element that still has the avatar & text.
-    const deduped = valid.filter(
-      ({ el }) => !valid.some((other) => other.el !== el && el.contains(other.el))
+    const candidates = Array.from(rowMap.values());
+    const deduped = candidates.filter(
+      ({ el }) => !candidates.some((other) => other.el !== el && el.contains(other.el))
     );
 
-    // Sort visually top-to-bottom (virtualized lists use translateY).
     return deduped.sort((a, b) => a.rect.top - b.rect.top);
+  }
+
+  function extractEmojiFallback(row) {
+    const imgs = row.querySelectorAll("img[alt]");
+    for (const img of imgs) {
+      const rect = img.getBoundingClientRect();
+      if (rect.width >= 12 && rect.width <= 26 && rect.height >= 12 && rect.height <= 26) {
+        const alt = (img.getAttribute("alt") || "").trim();
+        if (alt) return alt;
+      }
+    }
+    return "";
   }
 
   function getInboxThreads() {
@@ -379,7 +446,10 @@
         }
       }
 
-      if (!preview) continue;
+      if (!preview) {
+        preview = extractEmojiFallback(row) || "Sent a message";
+      }
+
       // Ignore outgoing messages sent by the user themselves.
       if (/^(?:you:|you sent\b|you reacted\b|you replied\b|seen\b)/i.test(preview)) {
         continue;
@@ -454,13 +524,14 @@
     }
   }
 
-  function notifyForThread(thread) {
-    const avatarDataUrl = extractAvatarDataUrl(thread.avatarImg);
+  async function notifyForThread(thread) {
+    const avatarDataUrl = await loadAvatarDataUrl(thread.avatarImg, thread.avatarUrl);
     sendNotification({
       sender: thread.sender,
       text: thread.preview,
       avatarDataUrl,
-      avatarUrl: thread.avatarUrl || ""
+      avatarUrl: thread.avatarUrl || "",
+      isGeneric: false
     });
   }
 
@@ -481,8 +552,6 @@
     lastPath = location.pathname;
     pendingIncrease = null;
 
-    // Only apply route warmup when crossing into or out of /direct/, not when
-    // switching between two chats inside /direct/t/*.
     if (wasDirect !== isDirect) {
       routeChangedAt = now;
       if (isDirect) {
@@ -503,8 +572,6 @@
     const inboxThreads = getInboxThreads();
     const unreadThreads = inboxThreads.filter((t) => t.isUnread);
 
-    // Authoritative DM count: prefer the Direct sidebar badge whenever the Direct link is mounted.
-    // Only fall back to document.title when on /direct/* and the sidebar link isn't visible.
     const effectiveCount = badgeState.found
       ? badgeState.count
       : isDirectPage
@@ -566,8 +633,7 @@
       }
     }
 
-    // 3. Lower baseline quickly (1.5s) ONLY when the Direct badge is actually mounted
-    //    (prevents Stories/modals unmounting the sidebar from resetting baseline to 0).
+    // 3. Lower baseline quickly (1.5s) ONLY when the Direct badge is actually mounted.
     const activeBaseline = badgeState.found ? baselineBadgeCount : baselineTitleCount;
     if (effectiveCount !== null && effectiveCount < activeBaseline) {
       if (!dropCandidate || dropCandidate.count !== effectiveCount) {
@@ -580,7 +646,6 @@
           baselineTitleCount = effectiveCount;
         }
         if (effectiveCount === 0) {
-          // All messages read; allow future identical short messages (e.g. "hi") to notify again.
           clearSeenKeys();
         }
         dropCandidate = null;
@@ -595,10 +660,8 @@
       for (const t of unreadThreads) {
         if (seenUnreadKeys.has(t.key)) continue;
 
-        // Always record the key so it won't re-trigger later.
         addSeenKey(t.key);
 
-        // Never notify for old unread threads (e.g. revealed by scrolling or slow load).
         const isOldByTime = t.ageMinutes !== null && t.ageMinutes > MAX_FRESH_AGE_MINUTES;
         const isTooFarDown = t.rowIndex >= MAX_TOP_ROWS_FOR_NOTIFY;
         if (isOldByTime || isTooFarDown) {
@@ -606,7 +669,7 @@
         }
 
         if (!notifiedFromThread) {
-          notifyForThread(t);
+          void notifyForThread(t);
           if (badgeState.found) {
             baselineBadgeCount = Math.max(baselineBadgeCount, badgeState.count);
           }
@@ -635,7 +698,7 @@
         }
         pendingIncrease = null;
 
-        // Try to grab sender, preview, and avatar from the freshest inbox thread.
+        // Grab sender, preview, and avatar from the top inbox thread.
         const freshThread = isDirectPage
           ? unreadThreads.find(
               (t) =>
@@ -645,18 +708,20 @@
             inboxThreads.find(
               (t) =>
                 t.rowIndex < 3 &&
-                t.ageMinutes !== null &&
-                t.ageMinutes <= MAX_FRESH_AGE_MINUTES
-            )
+                (t.ageMinutes === null || t.ageMinutes <= 5)
+            ) ||
+            inboxThreads[0] ||
+            null
           : null;
 
         if (freshThread) {
           addSeenKey(freshThread.key);
-          notifyForThread(freshThread);
+          void notifyForThread(freshThread);
         } else {
           sendNotification({
             sender: "Instagram",
-            text: "You received a new message."
+            text: "You received a new message.",
+            isGeneric: true
           });
         }
       }
@@ -672,9 +737,6 @@
     characterData: true
   });
 
-  // Periodic fallback check
   setInterval(runCheck, 4000);
-
-  // Initial silent baseline
   setTimeout(runCheck, 800);
 })();
