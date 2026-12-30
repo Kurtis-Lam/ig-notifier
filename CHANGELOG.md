@@ -1,3 +1,8 @@
+## 1.1.0
+- Displays the sender's profile picture in notifications when available (falls back to the Instagram logo).
+- Removes the total unread count subtitle (e.g. `6 unread`) from notification banners.
+- Broadens `/direct/inbox/` thread row detection so sender names and message snippets are reliably extracted across Instagram Web layouts.
+
 ## 1.0.2
 - Fixes missed notifications when receiving a new DM from another account (including right after reading a message, when a thread already had unread messages, or when non-DM notifications are in the page title).
 - Fixes old unread messages popping up when scrolling the inbox, when relative timestamps tick over (e.g. `5m` → `6m`, `1h` → `2h`), when Instagram loads slowly, or after closing fullscreen Stories/modals.

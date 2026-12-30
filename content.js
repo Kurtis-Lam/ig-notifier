@@ -214,23 +214,30 @@
   }
 
   function hasBlueUnreadDot(row) {
-    const candidates = row.querySelectorAll("span, div");
+    const candidates = row.querySelectorAll("span, div, svg");
     for (const el of candidates) {
-      if (el.children.length !== 0) continue;
-      if ((el.textContent || "").trim() !== "") continue;
+      const isSvg = el.tagName.toLowerCase() === "svg";
+      if (!isSvg && (el.children.length !== 0 || (el.textContent || "").trim() !== "")) {
+        continue;
+      }
       const rect = el.getBoundingClientRect();
       if (rect.width < 5 || rect.width > 14 || rect.height < 5 || rect.height > 14) continue;
       if (Math.abs(rect.width - rect.height) > 2) continue;
 
       const style = window.getComputedStyle(el);
-      const bg = style.backgroundColor || "";
-      const rgb = bg.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      const colorStr = isSvg
+        ? style.fill && style.fill !== "none"
+          ? style.fill
+          : style.color || ""
+        : style.backgroundColor || "";
+      const rgb = colorStr.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
       if (!rgb) continue;
       const r = parseInt(rgb[1], 10);
       const g = parseInt(rgb[2], 10);
       const b = parseInt(rgb[3], 10);
-      // Instagram unread dot is bright blue (e.g. rgb(0, 149, 246) or rgb(74, 93, 249)).
-      if (b >= 200 && b - r >= 80 && g <= 180) {
+      // Instagram unread dot is bright blue/indigo (e.g. rgb(0, 149, 246), rgb(74, 93, 249)).
+      if (b >= 190 && b - r >= 70 && g <= 185) {
+        if (isSvg) return true;
         const radius = parseFloat(style.borderRadius) || 0;
         if (radius >= 3 || style.borderRadius.includes("%")) {
           return true;
@@ -258,35 +265,73 @@
     return hasBlueUnreadDot(row);
   }
 
-  function collectThreadRows() {
-    const primary = Array.from(
-      document.querySelectorAll('[role="listitem"], a[href^="/direct/t/"]')
-    );
-    const listButtons = Array.from(
-      document.querySelectorAll('[role="list"] [role="button"]')
-    );
-
-    const rows = [];
-    for (const el of primary) {
-      // Skip wrappers that contain another matched thread row.
-      if (primary.some((other) => other !== el && el.contains(other))) continue;
-      rows.push(el);
+  function findRowAvatarImg(row) {
+    const imgs = row.querySelectorAll("img[src]");
+    for (const img of imgs) {
+      const rect = img.getBoundingClientRect();
+      if (
+        rect.width >= 32 &&
+        rect.width <= 76 &&
+        rect.height >= 32 &&
+        rect.height <= 76 &&
+        Math.abs(rect.width - rect.height) <= 6
+      ) {
+        return img;
+      }
     }
-
-    for (const btn of listButtons) {
-      if (rows.some((r) => r === btn || r.contains(btn) || btn.contains(r))) continue;
-      rows.push(btn);
-    }
-
-    // Keep only visible rows and sort visually top-to-bottom (virtualized lists use translateY).
-    return rows
-      .map((el) => ({ el, rect: el.getBoundingClientRect() }))
-      .filter(({ rect }) => rect.width > 80 && rect.height >= 36 && rect.height <= 140)
-      .sort((a, b) => a.rect.top - b.rect.top)
-      .map(({ el }) => el);
+    return null;
   }
 
-  function getUnreadThreads() {
+  function extractAvatarDataUrl(img) {
+    if (!img || !img.complete || img.naturalWidth === 0) return null;
+    try {
+      const size = 128;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, size, size);
+      return canvas.toDataURL("image/png");
+    } catch {
+      // Canvas may be tainted if CDN image lacks CORS headers; background.js will use avatarUrl.
+      return null;
+    }
+  }
+
+  function collectThreadRows() {
+    const rawCandidates = Array.from(
+      document.querySelectorAll(
+        '[role="listitem"], [role="row"], [role="button"], a[href^="/direct/t/"]'
+      )
+    );
+
+    const wideLayout = window.innerWidth > 900;
+    const valid = [];
+
+    for (const el of rawCandidates) {
+      if (el.closest("header, nav")) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 140 || rect.height < 44 || rect.height > 130) continue;
+      // On desktop split view, thread list is in the left inbox pane (not the right chat pane).
+      if (wideLayout && rect.left > 480) continue;
+
+      const avatarImg = findRowAvatarImg(el);
+      if (!avatarImg) continue;
+
+      valid.push({ el, rect, avatarImg });
+    }
+
+    // Deduplicate nested candidates: keep the innermost row element that still has the avatar & text.
+    const deduped = valid.filter(
+      ({ el }) => !valid.some((other) => other.el !== el && el.contains(other.el))
+    );
+
+    // Sort visually top-to-bottom (virtualized lists use translateY).
+    return deduped.sort((a, b) => a.rect.top - b.rect.top);
+  }
+
+  function getInboxThreads() {
     const results = [];
     if (!location.pathname.startsWith("/direct/")) {
       return results;
@@ -294,8 +339,7 @@
 
     const rows = collectThreadRows();
     for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (!rowHasUnreadIndicator(row)) continue;
+      const { el: row, avatarImg } = rows[i];
 
       const raw = (row.innerText || "").trim();
       if (!raw || raw.length > 350) continue;
@@ -341,13 +385,19 @@
         continue;
       }
 
+      const isUnread = rowHasUnreadIndicator(row);
+      const avatarUrl = avatarImg?.currentSrc || avatarImg?.src || "";
       const normalizedKey = `${sender.toLowerCase()}::${preview.toLowerCase()}`;
+
       results.push({
         key: normalizedKey,
         sender,
         preview,
+        avatarImg,
+        avatarUrl,
         ageMinutes,
-        rowIndex: i
+        rowIndex: i,
+        isUnread
       });
     }
 
@@ -404,6 +454,16 @@
     }
   }
 
+  function notifyForThread(thread) {
+    const avatarDataUrl = extractAvatarDataUrl(thread.avatarImg);
+    sendNotification({
+      sender: thread.sender,
+      text: thread.preview,
+      avatarDataUrl,
+      avatarUrl: thread.avatarUrl || ""
+    });
+  }
+
   function updateBadgeCount(count) {
     try {
       chrome.runtime.sendMessage({ type: "UNREAD_COUNT", count }, () => {
@@ -440,7 +500,8 @@
     const isDirectPage = location.pathname.startsWith("/direct/");
     const badgeState = parseDirectBadgeState();
     const titleCount = parseTitleCount();
-    const unreadThreads = getUnreadThreads();
+    const inboxThreads = getInboxThreads();
+    const unreadThreads = inboxThreads.filter((t) => t.isUnread);
 
     // Authoritative DM count: prefer the Direct sidebar badge whenever the Direct link is mounted.
     // Only fall back to document.title when on /direct/* and the sidebar link isn't visible.
@@ -545,11 +606,7 @@
         }
 
         if (!notifiedFromThread) {
-          sendNotification({
-            sender: t.sender,
-            text: t.preview,
-            count: Math.max(effectiveCount || 0, 1)
-          });
+          notifyForThread(t);
           if (badgeState.found) {
             baselineBadgeCount = Math.max(baselineBadgeCount, badgeState.count);
           }
@@ -571,7 +628,6 @@
         return;
       }
       if (now - pendingIncrease.since >= CONFIRM_DELAY_MS) {
-        const diff = effectiveCount - currentBaseline;
         if (badgeState.found) {
           baselineBadgeCount = effectiveCount;
         } else {
@@ -579,27 +635,28 @@
         }
         pendingIncrease = null;
 
-        // Try to grab preview from the freshest unread thread if we're on /direct/*.
+        // Try to grab sender, preview, and avatar from the freshest inbox thread.
         const freshThread = isDirectPage
           ? unreadThreads.find(
               (t) =>
                 t.rowIndex < MAX_TOP_ROWS_FOR_NOTIFY &&
                 (t.ageMinutes === null || t.ageMinutes <= MAX_FRESH_AGE_MINUTES)
+            ) ||
+            inboxThreads.find(
+              (t) =>
+                t.rowIndex < 3 &&
+                t.ageMinutes !== null &&
+                t.ageMinutes <= MAX_FRESH_AGE_MINUTES
             )
           : null;
 
         if (freshThread) {
           addSeenKey(freshThread.key);
-          sendNotification({
-            sender: freshThread.sender,
-            text: freshThread.preview,
-            count: effectiveCount
-          });
+          notifyForThread(freshThread);
         } else {
           sendNotification({
             sender: "Instagram",
-            text: diff > 1 ? `You have ${diff} new messages.` : "You received a new message.",
-            count: effectiveCount
+            text: "You received a new message."
           });
         }
       }

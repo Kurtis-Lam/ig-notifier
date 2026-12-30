@@ -69,9 +69,7 @@ async function handleMessage(message, sender) {
       const senderName = (message.sender || "Instagram").trim();
       const preview = settings.showPreview && message.text
         ? message.text.trim()
-        : message.count > 1
-          ? `You have ${message.count} unread messages.`
-          : "You received a new message.";
+        : "New message";
 
       // Deduplicate identical notifications fired simultaneously by multiple open Instagram tabs.
       const dedupKey = `${senderName.toLowerCase()}::${preview.toLowerCase()}`;
@@ -86,7 +84,13 @@ async function handleMessage(message, sender) {
         notificationTabMap.set(notifId, { tabId, windowId });
       }
 
-      await createNotification(notifId, senderName, preview, message.count);
+      await createNotificationWithFallback(
+        notifId,
+        senderName,
+        preview,
+        message.avatarDataUrl || null,
+        message.avatarUrl || null
+      );
       await chrome.storage.local.set({
         lastNotification: {
           sender: senderName,
@@ -112,7 +116,7 @@ async function handleMessage(message, sender) {
         notifId,
         "Instagram DM Notifier",
         "Notifications are working! You'll see alerts like this when new messages arrive.",
-        1
+        chrome.runtime.getURL("icons/icon128.png")
       );
       return { ok: true, permissionLevel: level, notifId };
     }
@@ -179,20 +183,34 @@ async function updateBadge(count) {
   }
 }
 
-function createNotification(notifId, title, message, count) {
+async function createNotificationWithFallback(notifId, title, message, avatarDataUrl, avatarUrl) {
+  const defaultIcon = chrome.runtime.getURL("icons/icon128.png");
+  const candidates = [];
+  if (avatarDataUrl) candidates.push(avatarDataUrl);
+  if (avatarUrl) candidates.push(avatarUrl);
+  candidates.push(defaultIcon);
+
+  let lastErr = null;
+  for (const iconUrl of candidates) {
+    try {
+      return await createNotification(notifId, title, message, iconUrl);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Failed to create notification");
+}
+
+function createNotification(notifId, title, message, iconUrl) {
   return new Promise((resolve, reject) => {
     const options = {
       type: "basic",
-      iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+      iconUrl: iconUrl || chrome.runtime.getURL("icons/icon128.png"),
       title,
       message,
       priority: 2,
       requireInteraction: false
     };
-
-    if (count > 1) {
-      options.contextMessage = `${count} unread`;
-    }
 
     chrome.notifications.create(notifId, options, (id) => {
       if (chrome.runtime.lastError) {
