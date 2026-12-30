@@ -7,7 +7,10 @@
   const ROUTE_WARMUP_MS = 1800;
   const CONFIRM_DELAY_MS = 800;
   const DROP_SETTLE_MS = 1500;
-  const MIN_NOTIFY_COOLDOWN_MS = 2000;
+  const MIN_NOTIFY_COOLDOWN_MS = 2500;
+  const SAME_KEY_COOLDOWN_MS = 60000;
+  const BURST_WINDOW_MS = 15000;
+  const MAX_NOTIFS_PER_BURST = 3;
   const CHECK_THROTTLE_MS = 250;
   const MAX_FRESH_AGE_MINUTES = 2;
   const MAX_TOP_ROWS_FOR_NOTIFY = 5;
@@ -32,6 +35,9 @@
   let seenUnreadKeys = loadSeenKeys();
   // senderLower -> { previewLower, isUnread, ageMinutes }
   const knownThreadSnapshots = new Map();
+  // key -> timestamp of last notification (prevents any loop/oscillation spam)
+  const recentlyNotifiedKeys = new Map();
+  const recentNotifyTimestamps = [];
   let lastNotifyTime = 0;
 
   let throttleTimer = null;
@@ -76,6 +82,33 @@
     if (seenUnreadKeys.size === 0) return;
     seenUnreadKeys.clear();
     saveSeenKeys();
+  }
+
+  function wasRecentlyNotified(key, now) {
+    const ts = recentlyNotifiedKeys.get(key);
+    return ts !== undefined && now - ts < SAME_KEY_COOLDOWN_MS;
+  }
+
+  function markKeyNotified(key, now) {
+    recentlyNotifiedKeys.set(key, now);
+    if (recentlyNotifiedKeys.size > 100) {
+      for (const [k, ts] of recentlyNotifiedKeys) {
+        if (now - ts >= SAME_KEY_COOLDOWN_MS) {
+          recentlyNotifiedKeys.delete(k);
+        }
+      }
+    }
+  }
+
+  function canSendNotificationNow(now) {
+    if (now - lastNotifyTime < MIN_NOTIFY_COOLDOWN_MS) return false;
+    while (
+      recentNotifyTimestamps.length > 0 &&
+      now - recentNotifyTimestamps[0] >= BURST_WINDOW_MS
+    ) {
+      recentNotifyTimestamps.shift();
+    }
+    return recentNotifyTimestamps.length < MAX_NOTIFS_PER_BURST;
   }
 
   function scheduleThrottledCheck() {
@@ -214,8 +247,8 @@
     return { clean: trimmed, ageMinutes: null };
   }
 
-  function isOutgoingPreview(preview) {
-    return /^(?:you:|you\s+(?:sent|replied|reacted|shared|liked|unsent|removed|called|missed|named|added|created|started)\b|seen\b)/i.test(
+  function isIgnoredPreview(preview) {
+    return /^(?:you:|you\s+(?:sent|replied|reacted|shared|liked|unsent|removed|called|missed|named|added|created|started)\b|seen\b|typing\b|.*\bis typing\b|sending\b|active\b)/i.test(
       preview.trim()
     );
   }
@@ -408,7 +441,9 @@
       return results;
     }
 
+    const seenSendersInPass = new Set();
     const rows = collectThreadRows();
+
     for (let i = 0; i < rows.length; i++) {
       const { el: row, avatarImg } = rows[i];
 
@@ -437,6 +472,11 @@
         continue;
       }
 
+      const senderLower = sender.toLowerCase();
+      // Keep only the topmost row per sender in a single pass to prevent snapshot oscillation.
+      if (seenSendersInPass.has(senderLower)) continue;
+      seenSendersInPass.add(senderLower);
+
       let preview = "";
       let ageMinutes = null;
 
@@ -454,10 +494,9 @@
         preview = extractEmojiFallback(row) || "Sent a message";
       }
 
-      const outgoing = isOutgoingPreview(preview);
+      const ignored = isIgnoredPreview(preview);
       const isUnread = rowHasUnreadIndicator(row);
       const avatarUrl = avatarImg?.currentSrc || avatarImg?.src || "";
-      const senderLower = sender.toLowerCase();
       const previewLower = preview.toLowerCase();
       const normalizedKey = `${senderLower}::${previewLower}`;
 
@@ -467,11 +506,11 @@
         senderLower,
         preview,
         previewLower,
-        outgoing,
+        ignored,
         avatarImg,
         avatarUrl,
         ageMinutes,
-        rowIndex: i,
+        rowIndex: results.length,
         isUnread
       });
     }
@@ -492,23 +531,20 @@
     }
   }
 
-  function findNewlyChangedIncomingThreads(threads) {
+  function findNewlyChangedIncomingThreads(threads, now) {
     const changed = [];
 
     for (const t of threads) {
       const prev = knownThreadSnapshots.get(t.senderLower);
 
-      // Always update the snapshot with the latest observed state.
       knownThreadSnapshots.set(t.senderLower, {
         previewLower: t.previewLower,
         isUnread: t.isUnread,
         ageMinutes: t.ageMinutes
       });
 
-      // Never notify for outgoing messages sent by the user themselves.
-      if (t.outgoing) continue;
+      if (t.ignored) continue;
 
-      // Never notify for old threads or threads far down the list (revealed by scrolling).
       const isOldByTime = t.ageMinutes !== null && t.ageMinutes > MAX_FRESH_AGE_MINUTES;
       const isTooFarDown = t.rowIndex >= MAX_TOP_ROWS_FOR_NOTIFY;
       if (isOldByTime || isTooFarDown) {
@@ -516,11 +552,14 @@
         continue;
       }
 
+      // Never re-notify a sender::preview pair we already notified recently.
+      if (seenUnreadKeys.has(t.key) || wasRecentlyNotified(t.key, now)) {
+        continue;
+      }
+
       if (!prev) {
-        // Brand-new thread appearing near the top of the inbox (e.g. an older chat just got a new DM).
-        // Require a fresh timestamp (now / 1m) or explicit unread indicator not previously seen.
         const isVeryFresh = t.ageMinutes !== null && t.ageMinutes <= 1;
-        if (isVeryFresh || (t.isUnread && !seenUnreadKeys.has(t.key))) {
+        if (isVeryFresh || t.isUnread) {
           changed.push(t);
         }
         continue;
@@ -567,127 +606,21 @@
     }
   }
 
-  function isPwaWindow() {
-    try {
-      return (
-        window.matchMedia("(display-mode: standalone)").matches ||
-        window.matchMedia("(display-mode: minimal-ui)").matches ||
-        window.matchMedia("(display-mode: window-controls-overlay)").matches
-      );
-    } catch {
-      return false;
-    }
-  }
-
-  function canUseWebNotification() {
-    return (
-      isPwaWindow() &&
-      typeof Notification !== "undefined" &&
-      Notification.permission === "granted"
-    );
-  }
-
-  function showWebNotification(title, body, icon) {
-    try {
-      const opts = { body, silent: true };
-      if (icon) opts.icon = icon;
-      const n = new Notification(title, opts);
-      n.onclick = () => {
-        try {
-          window.focus();
-        } catch {
-          // Ignore focus errors.
-        }
-        try {
-          chrome.runtime.sendMessage({ type: "OPEN_INSTAGRAM" }, () => {
-            void chrome.runtime.lastError;
-          });
-        } catch {
-          // Ignore context errors.
-        }
-        n.close();
-      };
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  // In the installed Instagram Chrome App (PWA), request site notification permission once
-  // on the first user click so macOS shows the Instagram app logo on notifications.
-  if (
-    isPwaWindow() &&
-    typeof Notification !== "undefined" &&
-    Notification.permission === "default"
-  ) {
-    const requestOnGesture = () => {
-      try {
-        Notification.requestPermission().catch(() => {});
-      } catch {
-        // Ignore permission request errors.
-      }
-    };
-    window.addEventListener("pointerdown", requestOnGesture, { once: true, passive: true });
-  }
-
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type === "SHOW_TEST_WEB_NOTIFICATION") {
-      if (!canUseWebNotification()) {
-        sendResponse({
-          ok: false,
-          permission: typeof Notification !== "undefined" ? Notification.permission : "unsupported",
-          isPwa: isPwaWindow()
-        });
-        return;
-      }
-      const shown = showWebNotification(
-        "Instagram DM Notifier",
-        "Notifications are working via the Instagram app!",
-        null
-      );
-      sendResponse({ ok: shown, permission: Notification.permission, isPwa: true });
-    }
-  });
-
   function sendNotification(payload) {
     const now = Date.now();
-    if (now - lastNotifyTime < MIN_NOTIFY_COOLDOWN_MS) return;
+    if (!canSendNotificationNow(now)) return;
     lastNotifyTime = now;
-
-    const pwaWebNotif = canUseWebNotification();
+    recentNotifyTimestamps.push(now);
 
     try {
       chrome.runtime.sendMessage(
         {
           type: "NEW_DM",
           ...payload,
-          isVisible: document.visibilityState === "visible",
-          canUseWebNotification: pwaWebNotif
+          isVisible: document.visibilityState === "visible"
         },
         (res) => {
           if (chrome.runtime.lastError) return;
-          if (res?.useWebNotification && res.notif) {
-            const shown = showWebNotification(
-              res.notif.title,
-              res.notif.body,
-              res.notif.icon || null
-            );
-            if (!shown) {
-              // Fallback to Chrome extension notification if web Notification failed.
-              chrome.runtime.sendMessage(
-                {
-                  type: "NEW_DM",
-                  ...payload,
-                  isVisible: document.visibilityState === "visible",
-                  canUseWebNotification: false,
-                  skipDedup: true
-                },
-                () => {
-                  void chrome.runtime.lastError;
-                }
-              );
-            }
-          }
           if (res?.playSound) {
             playChime();
           }
@@ -699,6 +632,9 @@
   }
 
   async function notifyForThread(thread) {
+    const now = Date.now();
+    addSeenKey(thread.key);
+    markKeyNotified(thread.key, now);
     const avatarDataUrl = await loadAvatarDataUrl(thread.avatarImg, thread.avatarUrl);
     sendNotification({
       sender: thread.sender,
@@ -839,10 +775,9 @@
 
     // 4. Diff inbox threads against known snapshots to find genuinely new incoming messages.
     if (isDirectPage && inboxBaselined && inboxThreads.length > 0) {
-      const changedIncoming = findNewlyChangedIncomingThreads(inboxThreads);
+      const changedIncoming = findNewlyChangedIncomingThreads(inboxThreads, now);
       if (changedIncoming.length > 0) {
         const newest = changedIncoming[0];
-        addSeenKey(newest.key);
         void notifyForThread(newest);
         if (badgeState.found) {
           baselineBadgeCount = Math.max(baselineBadgeCount, badgeState.count);
@@ -869,21 +804,19 @@
         }
         pendingIncrease = null;
 
-        // Only attach a thread if it is genuinely unread and not previously seen — NEVER blindly
-        // grab inboxThreads[0] (which could be an unrelated pinned or outgoing thread).
         const unseenUnread = isDirectPage
           ? inboxThreads.find(
               (t) =>
-                !t.outgoing &&
+                !t.ignored &&
                 t.isUnread &&
                 !seenUnreadKeys.has(t.key) &&
+                !wasRecentlyNotified(t.key, now) &&
                 t.rowIndex < MAX_TOP_ROWS_FOR_NOTIFY &&
                 (t.ageMinutes === null || t.ageMinutes <= MAX_FRESH_AGE_MINUTES)
             )
           : null;
 
         if (unseenUnread) {
-          addSeenKey(unseenUnread.key);
           void notifyForThread(unseenUnread);
         } else {
           sendNotification({

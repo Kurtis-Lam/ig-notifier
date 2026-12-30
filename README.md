@@ -6,7 +6,6 @@ WhatsApp-style desktop notifications, unread count badge, and optional sound ale
 
 - **Native desktop notifications** with click-to-focus straight to your Instagram DMs.
 - **Sender name, message preview, and profile picture** when viewing `/direct/inbox/`.
-- **Instagram app logo on macOS** when running inside the installed **Instagram Chrome App (PWA)** (falls back to Chrome notifications in regular browser tabs).
 - **Unread badge counter** on the extension toolbar icon.
 - **Optional chime sound** via the Web Audio API (no external audio files).
 - **Popup diagnostics** showing Instagram tab connection state, Chrome/macOS notification permission status, and a **Send test notification** button.
@@ -36,18 +35,9 @@ Then load the cloned folder via **Load unpacked** in `chrome://extensions/`.
 2. Click the extension icon in Chrome's toolbar.
 3. Press **Send test notification** to verify banners appear.
 
-## Show the Instagram Logo Instead of Chrome (macOS)
-
-On macOS, Notification Center always shows the owning app's icon on the left side of a notification banner (`Google Chrome` for normal Chrome tabs). To get the **Instagram logo on the left** (with the sender's profile picture on the right):
-
-1. Open `https://www.instagram.com/direct/inbox/` in Chrome.
-2. Install it as a Chrome App (PWA): click the **⋮ menu → Cast, save, and share → Install page as app...** (or click the install icon in the address bar).
-3. Open the installed **Instagram** app and click anywhere once inside the window — when prompted *"instagram.com wants to Show notifications"*, click **Allow**.
-   - If you don't see a prompt, click the **⋮ menu** inside the Instagram app → **App info / Site settings** → set **Notifications** to **Allow** (or allow `https://www.instagram.com` in `chrome://settings/content/notifications`).
-4. In **macOS System Settings → Notifications → Instagram**, enable **Allow Notifications** and choose **Banners** or **Alerts**.
-5. Keep the Instagram app open on `/direct/inbox/` — notifications will now be delivered through the **Instagram** app with the Instagram logo on the left and the sender's profile picture on the right.
-
 ## macOS Notification Checklist
+
+> **Note on the Chrome logo:** On macOS, Notification Center always displays the Google Chrome icon on the left side of notifications sent by Chrome and Chrome PWAs; the sender's profile picture (or Instagram logo fallback) is displayed on the right.
 
 If the test banner doesn't appear:
 - Open **System Settings → Notifications → Google Chrome** (and **Google Chrome Helper (Alerts)** or **Instagram**, if listed) and enable **Allow Notifications**.

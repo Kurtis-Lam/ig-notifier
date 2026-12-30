@@ -81,13 +81,7 @@ testBtn.addEventListener("click", () => {
       return;
     }
     if (res?.ok) {
-      if (res.viaPwa) {
-        showToast("Sent via Instagram app!");
-      } else if (res.pwaNeedsPermission) {
-        showToast("Sent via Chrome. Allow notifications in the Instagram app for the IG logo.");
-      } else {
-        showToast("Sent! If no banner appears, check macOS Notification Center.");
-      }
+      showToast("Sent! If no banner appears, check macOS Notification Center.");
     } else {
       showToast(res?.error || "Failed: check Chrome notification permissions");
     }

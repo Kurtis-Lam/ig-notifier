@@ -1,3 +1,7 @@
+## 1.2.1
+- Fixes non-stop repeated notification spam by deduplicating inbox rows per sender, enforcing a 60-second per-message cooldown, ignoring transient status text (`Typing...`, `Sending...`), and adding a burst rate-limit safety fuse.
+- Reverts the experimental PWA Web Notification path back to standard Chrome notifications (macOS Chrome still displays the Chrome icon on the left even for PWA web notifications).
+
 ## 1.2.0
 - Uses native Web Notifications when running inside the installed **Instagram Chrome App (PWA)** so macOS displays the **Instagram app logo** on the left (with the sender's profile picture on the right).
 - Automatically prompts for `instagram.com` notification permission on first click inside the Instagram Chrome App, and falls back seamlessly to Chrome notifications in regular tabs.
