@@ -82,12 +82,38 @@ async function handleMessage(message, sender) {
         : "New message";
 
       // Deduplicate identical notifications fired simultaneously by multiple open Instagram tabs.
-      const dedupKey = `${senderName.toLowerCase()}::${preview.toLowerCase()}`;
-      const now = Date.now();
-      if (lastNotifDedup.key === dedupKey && now - lastNotifDedup.time < CROSS_TAB_DEDUP_MS) {
-        return { ok: true, skipped: "duplicate" };
+      if (!message.skipDedup) {
+        const dedupKey = `${senderName.toLowerCase()}::${preview.toLowerCase()}`;
+        const now = Date.now();
+        if (lastNotifDedup.key === dedupKey && now - lastNotifDedup.time < CROSS_TAB_DEDUP_MS) {
+          return { ok: true, skipped: "duplicate" };
+        }
+        lastNotifDedup = { key: dedupKey, time: now };
       }
-      lastNotifDedup = { key: dedupKey, time: now };
+
+      await chrome.storage.local.set({
+        lastNotification: {
+          sender: senderName,
+          preview,
+          time: Date.now()
+        }
+      });
+
+      // When running inside the installed Instagram Chrome App (PWA) with site notification
+      // permission granted, let the PWA deliver a Web Notification so macOS shows the
+      // Instagram app icon on the left instead of Chrome's icon.
+      if (message.canUseWebNotification) {
+        return {
+          ok: true,
+          playSound: settings.sound,
+          useWebNotification: true,
+          notif: {
+            title: senderName,
+            body: preview,
+            icon: message.avatarDataUrl || message.avatarUrl || null
+          }
+        };
+      }
 
       const notifId = `ig-dm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       if (tabId !== undefined) {
@@ -101,18 +127,18 @@ async function handleMessage(message, sender) {
         message.avatarDataUrl || null,
         message.avatarUrl || null
       );
-      await chrome.storage.local.set({
-        lastNotification: {
-          sender: senderName,
-          preview,
-          time: Date.now()
-        }
-      });
 
       return { ok: true, playSound: settings.sound };
     }
 
     case "TEST_NOTIFICATION": {
+      // If the Instagram Chrome App (PWA) is open and has site notification permission,
+      // send the test notification through the PWA so macOS shows the Instagram app logo.
+      const pwaResult = await tryTestPwaNotification();
+      if (pwaResult.sent) {
+        return { ok: true, permissionLevel: "granted", viaPwa: true };
+      }
+
       const level = await getPermissionLevel();
       if (level === "denied") {
         return {
@@ -128,7 +154,13 @@ async function handleMessage(message, sender) {
         "Notifications are working! You'll see alerts like this when new messages arrive.",
         chrome.runtime.getURL("icons/icon128.png")
       );
-      return { ok: true, permissionLevel: level, notifId };
+      return {
+        ok: true,
+        permissionLevel: level,
+        notifId,
+        viaPwa: false,
+        pwaNeedsPermission: pwaResult.needsPermission
+      };
     }
 
     case "GET_STATUS": {
@@ -161,6 +193,43 @@ async function handleMessage(message, sender) {
     default:
       return { ok: false, error: "Unknown message type" };
   }
+}
+
+async function tryTestPwaNotification() {
+  let needsPermission = false;
+  try {
+    const tabs = await chrome.tabs.query({ url: "https://www.instagram.com/*" });
+    for (const tab of tabs) {
+      if (tab.id === undefined || tab.windowId === undefined) continue;
+      let win;
+      try {
+        win = await chrome.windows.get(tab.windowId);
+      } catch {
+        continue;
+      }
+      if (win?.type !== "app") continue;
+
+      const res = await new Promise((resolve) => {
+        chrome.tabs.sendMessage(tab.id, { type: "SHOW_TEST_WEB_NOTIFICATION" }, (reply) => {
+          if (chrome.runtime.lastError) {
+            resolve(null);
+          } else {
+            resolve(reply);
+          }
+        });
+      });
+
+      if (res?.ok) {
+        return { sent: true, needsPermission: false };
+      }
+      if (res?.isPwa && res?.permission !== "granted") {
+        needsPermission = true;
+      }
+    }
+  } catch {
+    // Ignore errors and fall back to chrome.notifications.
+  }
+  return { sent: false, needsPermission };
 }
 
 async function getSettings() {

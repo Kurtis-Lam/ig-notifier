@@ -1,3 +1,8 @@
+## 1.2.0
+- Uses native Web Notifications when running inside the installed **Instagram Chrome App (PWA)** so macOS displays the **Instagram app logo** on the left (with the sender's profile picture on the right).
+- Automatically prompts for `instagram.com` notification permission on first click inside the Instagram Chrome App, and falls back seamlessly to Chrome notifications in regular tabs.
+- Updates **Send test notification** and [README.md](README.md) with step-by-step Instagram Chrome App (PWA) setup instructions.
+
 ## 1.1.2
 - Fixes wrong sender/message being shown when a new DM arrives (removes the blind top-thread fallback that could pick an unrelated pinned or outgoing chat).
 - Uses inbox snapshot diffing to detect the exact thread whose preview changed, flipped to unread, or jumped to the top with a fresh timestamp.

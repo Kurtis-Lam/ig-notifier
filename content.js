@@ -567,20 +567,127 @@
     }
   }
 
+  function isPwaWindow() {
+    try {
+      return (
+        window.matchMedia("(display-mode: standalone)").matches ||
+        window.matchMedia("(display-mode: minimal-ui)").matches ||
+        window.matchMedia("(display-mode: window-controls-overlay)").matches
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function canUseWebNotification() {
+    return (
+      isPwaWindow() &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    );
+  }
+
+  function showWebNotification(title, body, icon) {
+    try {
+      const opts = { body, silent: true };
+      if (icon) opts.icon = icon;
+      const n = new Notification(title, opts);
+      n.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // Ignore focus errors.
+        }
+        try {
+          chrome.runtime.sendMessage({ type: "OPEN_INSTAGRAM" }, () => {
+            void chrome.runtime.lastError;
+          });
+        } catch {
+          // Ignore context errors.
+        }
+        n.close();
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // In the installed Instagram Chrome App (PWA), request site notification permission once
+  // on the first user click so macOS shows the Instagram app logo on notifications.
+  if (
+    isPwaWindow() &&
+    typeof Notification !== "undefined" &&
+    Notification.permission === "default"
+  ) {
+    const requestOnGesture = () => {
+      try {
+        Notification.requestPermission().catch(() => {});
+      } catch {
+        // Ignore permission request errors.
+      }
+    };
+    window.addEventListener("pointerdown", requestOnGesture, { once: true, passive: true });
+  }
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "SHOW_TEST_WEB_NOTIFICATION") {
+      if (!canUseWebNotification()) {
+        sendResponse({
+          ok: false,
+          permission: typeof Notification !== "undefined" ? Notification.permission : "unsupported",
+          isPwa: isPwaWindow()
+        });
+        return;
+      }
+      const shown = showWebNotification(
+        "Instagram DM Notifier",
+        "Notifications are working via the Instagram app!",
+        null
+      );
+      sendResponse({ ok: shown, permission: Notification.permission, isPwa: true });
+    }
+  });
+
   function sendNotification(payload) {
     const now = Date.now();
     if (now - lastNotifyTime < MIN_NOTIFY_COOLDOWN_MS) return;
     lastNotifyTime = now;
+
+    const pwaWebNotif = canUseWebNotification();
 
     try {
       chrome.runtime.sendMessage(
         {
           type: "NEW_DM",
           ...payload,
-          isVisible: document.visibilityState === "visible"
+          isVisible: document.visibilityState === "visible",
+          canUseWebNotification: pwaWebNotif
         },
         (res) => {
           if (chrome.runtime.lastError) return;
+          if (res?.useWebNotification && res.notif) {
+            const shown = showWebNotification(
+              res.notif.title,
+              res.notif.body,
+              res.notif.icon || null
+            );
+            if (!shown) {
+              // Fallback to Chrome extension notification if web Notification failed.
+              chrome.runtime.sendMessage(
+                {
+                  type: "NEW_DM",
+                  ...payload,
+                  isVisible: document.visibilityState === "visible",
+                  canUseWebNotification: false,
+                  skipDedup: true
+                },
+                () => {
+                  void chrome.runtime.lastError;
+                }
+              );
+            }
+          }
           if (res?.playSound) {
             playChime();
           }
